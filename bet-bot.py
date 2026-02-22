@@ -2,7 +2,8 @@ import requests
 import time
 from datetime import datetime, timedelta
 import os
-from telegram import Bot, ParseMode
+from telegram import Bot
+from telegram.constants import ParseMode
 
 # ==================== НАСТРОЙКИ (заполняются в Render) ====================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
