@@ -5,29 +5,30 @@ import os
 from telegram import Bot
 from telegram.constants import ParseMode
 
-# ==================== НАСТРОЙКИ (заполняются в Render) ====================
+# ==================== НАСТРОЙКИ (для Render / Railway) ====================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 ODDS_API_KEY = os.getenv("ODDS_API_KEY")
 
-# Тестовый режим
-BANKROLL = 50000          # 50 000 рублей — тестовый банк
-STAKE_PERCENT = 5.0       # Фиксированная безопасная ставка 5%
+BANKROLL = 50000
+STAKE_PERCENT = 5.0
 MIN_VALUE_PERCENT = 7.0
+
+# Лимит API
+MAX_REQUESTS_PER_MONTH = 495
+REQUESTS_THIS_MONTH = 0
+MONTH_START = datetime.utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
 bot = Bot(token=TELEGRAM_TOKEN)
 sent_matches = set()
-stakes_today = []         # Для ежедневной статистики
+stakes_today = []
 
-# ==================== ТУРНИРЫ (все основные) ====================
+# Все основные турниры
 SPORTS = [
-    # Большой шлем
     "tennis_atp_aus_open_singles", "tennis_wta_aus_open_singles",
     "tennis_atp_french_open_singles", "tennis_wta_french_open_singles",
     "tennis_atp_wimbledon_singles", "tennis_wta_wimbledon_singles",
     "tennis_atp_us_open_singles", "tennis_wta_us_open_singles",
-
-    # Masters 1000
     "tennis_atp_indian_wells", "tennis_wta_indian_wells",
     "tennis_atp_miami", "tennis_wta_miami",
     "tennis_atp_monte_carlo",
@@ -38,13 +39,21 @@ SPORTS = [
     "tennis_atp_paris"
 ]
 
-def fair_probabilities(prices):
-    if len(prices) < 2:
-        return None, None
-    implied = sum(1 / p for p in prices)
-    return [(1 / p) / implied for p in prices]
+def can_make_request():
+    global REQUESTS_THIS_MONTH, MONTH_START
+    now = datetime.utcnow()
+    if now.month != MONTH_START.month or now.year != MONTH_START.year:
+        MONTH_START = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        REQUESTS_THIS_MONTH = 0
+    if REQUESTS_THIS_MONTH >= MAX_REQUESTS_PER_MONTH:
+        print("Достигнут лимит 495 запросов в месяц")
+        return False
+    REQUESTS_THIS_MONTH += 1
+    return True
 
 def get_tennis_matches():
+    if not can_make_request():
+        return []
     all_matches = []
     for sport in SPORTS:
         url = f"https://api.the-odds-api.com/v4/sports/{sport}/odds"
@@ -60,9 +69,8 @@ def get_tennis_matches():
             if r.status_code == 200:
                 data = r.json()
                 all_matches.extend(data)
-                print(f"✓ {len(data)} матчей из {sport}")
         except Exception as e:
-            print(f"✗ Ошибка {sport}: {e}")
+            print(f"Ошибка {sport}: {e}")
         time.sleep(1.1)
     return all_matches
 
@@ -80,11 +88,9 @@ def process_match(match):
     commence = datetime.fromisoformat(commence_str.replace("Z", "+00:00"))
     minutes_to_start = (commence - datetime.utcnow()).total_seconds() / 60
 
-    # Сигнал только за 15-25 минут до начала матча
     if not (15 < minutes_to_start < 25):
         return None
 
-    # Расчёт value
     bookmakers = match.get("bookmakers", [])
     if len(bookmakers) < 2:
         return None
@@ -143,6 +149,21 @@ def process_match(match):
 
     return text
 
+def status_update():
+    now_cet = datetime.utcnow() + timedelta(hours=1)
+    matches = get_tennis_matches()
+    signals = 0
+    for match in matches:
+        msg = process_match(match)
+        if msg:
+            bot.send_message(chat_id=CHAT_ID, text=msg, parse_mode=ParseMode.MARKDOWN)
+            signals += 1
+
+    text = f"🕒 {now_cet.strftime('%H:%M')} CET\nМатчей найдено: {len(matches)}\nСигналов: {signals}"
+    if len(matches) == 0:
+        text += "\n⚠️ Матчей нет — сезон на паузе."
+    bot.send_message(chat_id=CHAT_ID, text=text, parse_mode=ParseMode.MARKDOWN)
+
 def daily_summary():
     now_cet = datetime.utcnow() + timedelta(hours=1)
     text = f"📊 ИТОГИ ДНЯ ({now_cet.strftime('%d.%m.%Y')} CET)\n\n"
@@ -158,40 +179,29 @@ def daily_summary():
             text += f"• {s['player']} ({s['odds']:.2f}) — {s['stake']:.0f} руб\n"
 
     bot.send_message(chat_id=CHAT_ID, text=text, parse_mode=ParseMode.MARKDOWN)
-    print("Отправлены итоги дня")
     stakes_today.clear()
 
 def main():
-    print("Бот запущен на Render.com — БЕТА-ТЕСТ")
-    print("Проверки и уведомления в 10:00, 14:00, 18:00, 22:00 CET")
-    print("Итоги дня в 23:00 CET")
-
+    print("Бот запущен. Лимит: 495 запросов/месяц. Проверки каждые 90 минут")
     while True:
         now_cet = datetime.utcnow() + timedelta(hours=1)
         h = now_cet.hour
         m = now_cet.minute
 
-        # 4 проверки в сутки
-        if h in [10, 14, 18, 22] and m < 5:
-            matches = get_tennis_matches()
-            signals = 0
-            for match in matches:
-                msg = process_match(match)
-                if msg:
-                    bot.send_message(chat_id=CHAT_ID, text=msg, parse_mode=ParseMode.MARKDOWN)
-                    signals += 1
-
-            # Всегда отправляем статус
-            status = f"🕒 {now_cet.strftime('%H:%M')} CET\nМатчей найдено: {len(matches)}\nСигналов: {signals}"
-            if len(matches) == 0:
-                status += "\n⚠️ Матчей нет — сезон на паузе."
-            bot.send_message(chat_id=CHAT_ID, text=status)
+        # Статусы каждые 6 часов
+        if h in [0, 6, 12, 18] and m < 5:
+            status_update()
 
         # Итоги дня в 23:00
         if h == 23 and m < 5:
             daily_summary()
 
-        time.sleep(300)  # 5 минут
+        # Фоновая проверка прогнозов
+        matches = get_tennis_matches()
+        for match in matches:
+            process_match(match)
+
+        time.sleep(5400)  # 90 минут
 
 if __name__ == "__main__":
     main()
